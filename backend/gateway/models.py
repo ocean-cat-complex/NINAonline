@@ -38,6 +38,8 @@ class DriverDescriptor(BaseModel):
     name: str
     category: str = "Simulator"          # Simulator | ASCOM | Alpaca | Native
     description: str = ""
+    connected: bool = False
+    current: bool = False
 
 
 class DeviceSummary(BaseModel):

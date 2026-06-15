@@ -114,9 +114,12 @@ class SimGateway(NinaGateway):
     # 设备生命周期
     # ====================================================================== #
     async def list_drivers(self, device_type: str) -> list[m.DriverDescriptor]:
+        st = self._state(device_type)
+        connected = bool(getattr(st, "connected", False))
         sim = m.DriverDescriptor(id=f"sim.{device_type}", name=f"模拟{device_type}",
                                  category="Simulator",
-                                 description="内置模拟驱动,无需硬件")
+                                 description="内置模拟驱动,无需硬件",
+                                 connected=connected, current=connected)
         ascom = m.DriverDescriptor(id=f"ascom.{device_type}", name=f"ASCOM {device_type} (未接入)",
                                    category="ASCOM", description="占位:provider=live 时由 NINA 提供")
         return [sim, ascom]

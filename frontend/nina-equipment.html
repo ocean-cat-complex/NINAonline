@@ -48,8 +48,11 @@ function row(type,zh,en){
 
 async function loadDrivers(type, sel){
   const d = await Ops.get(`/api/equipment/${type}/list`);
-  sel.innerHTML = (d.drivers||[]).map(dr=>`<option value="${dr.id}">${dr.name} · ${dr.category}</option>`).join("")
+  const drivers = d.drivers || [];
+  sel.innerHTML = drivers.map(dr=>`<option value="${dr.id}">${dr.name} · ${dr.category}</option>`).join("")
     || `<option value="">无可用驱动</option>`;
+  const current = drivers.find(dr=>dr.current || dr.connected);
+  if(current) sel.value = current.id;
 }
 
 async function refresh(){
@@ -57,13 +60,20 @@ async function refresh(){
   const byType = Object.fromEntries((d.devices||[]).map(x=>[x.type,x]));
   document.querySelectorAll(".eq").forEach(el=>{
     const t = el.dataset.type, st = byType[t]||{};
+    const driver = el.querySelector(".driver");
+    if(st.driver_id && [...driver.options].some(opt=>opt.value === st.driver_id)){
+      driver.value = st.driver_id;
+    }else if(st.connected){
+      const byName = [...driver.options].find(opt=>opt.textContent.split(" · ")[0] === st.name);
+      if(byName) driver.value = byName.value;
+    }
     el.querySelector(".info").innerHTML = st.connected
       ? `<span class="dot on"></span> <span style="color:var(--gold)">${st.name}</span>`
         + (st.detail?` · ${st.detail}`:"")
       : `<span class="dot"></span> 未连接`;
     el.querySelector(".btn-conn").disabled = st.connected;
     el.querySelector(".btn-disc").disabled = !st.connected;
-    el.querySelector(".driver").disabled = st.connected;
+    driver.disabled = st.connected;
   });
 }
 

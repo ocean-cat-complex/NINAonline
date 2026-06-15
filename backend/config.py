@@ -20,7 +20,7 @@ def _bool(name: str, default: bool) -> bool:
 @dataclass
 class Settings:
     # 服务
-    host: str = os.environ.get("NINAWEB_HOST", "0.0.0.0")          # 0.0.0.0 = 局域网可达
+    host: str = os.environ.get("NINAWEB_HOST", "127.0.0.1")
     port: int = int(os.environ.get("NINAWEB_PORT", "8788"))
 
     # 后端 Provider: "sim" 模拟引擎 | "live" 对接真实 NINA Advanced API

@@ -73,10 +73,14 @@ class LiveGateway(NinaGateway):
         out = []
         if isinstance(resp, list):
             for d in resp:
+                connected = bool(d.get("Connected"))
                 out.append(m.DriverDescriptor(
                     id=str(d.get("Id", d.get("id", ""))),
                     name=str(d.get("Name", d.get("DisplayName", "设备"))),
-                    category=str(d.get("Category", "ASCOM"))))
+                    category=str(d.get("Category", "ASCOM")),
+                    description=str(d.get("Description", "")),
+                    connected=connected,
+                    current=connected))
         return out
 
     async def connect(self, device_type: str, driver_id: str | None) -> dict:
@@ -101,7 +105,9 @@ class LiveGateway(NinaGateway):
             ok = isinstance(info, dict) and not info.get("_error")
             conn = bool(info.get("Connected")) if ok else False
             name = info.get("Name", "") if ok else ""
+            driver_id = str(info.get("DeviceId") or info.get("Id") or "") if ok else ""
             return m.DeviceSummary(type=t, connected=conn, name=name,
+                                   driver_id=driver_id,
                                    state="idle" if conn else "disconnected")
         return list(await asyncio.gather(*[one(t) for t in m.ALL_DEVICE_TYPES]))
 
