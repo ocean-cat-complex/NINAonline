@@ -1,5 +1,5 @@
-#!/usr/bin/env python3
-"""启动入口:python run.py  (默认模拟引擎,本机 127.0.0.1:8788)
+#!/opt/homebrew/bin/python3.13
+"""启动入口:由 scripts/start-web.sh 或显式 arm64 Python 调用。
 
 环境变量:
   NINAWEB_PROVIDER=sim|live      后端模式(默认 sim 模拟引擎)

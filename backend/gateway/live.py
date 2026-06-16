@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 from typing import Any
 
 import httpx
@@ -21,6 +22,18 @@ from config import Settings
 from events import EventBus
 from gateway import models as m
 from gateway.base import NinaGateway
+from gateway.sim import astro
+
+
+def _f(v, default: float = 0.0) -> float:
+    """安全解析浮点:NINA 对不可用值会返回字符串 "NaN" 或 None,
+    直接 float() 会得到 nan/抛错并污染 JSON。一律折回 default。"""
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return default
+    return default if (math.isnan(x) or math.isinf(x)) else x
+
 
 # 本系统设备名 -> NINA Advanced API 路径段
 NINA_DEV = {
@@ -40,8 +53,11 @@ class LiveGateway(NinaGateway):
         self._api = settings.nina_base_url.rstrip("/") + settings.nina_api_path
         # 连接超时压到 2s:NINA 不可达时快速失败,不拖垮整页
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=2.0))
+        # 站点缓存:get_mount 读到 NINA 真实台址后更新,供 get_conditions 算日高度
+        self._site = (settings.site_lat, settings.site_lng)
         self._ws_task: asyncio.Task | None = None
         self._stop = False
+        self._image_seq = 0          # 每收到一次 IMAGE-PREPARED 自增 → 作为"新图就绪"的真实信号
 
     async def start(self) -> None:
         self._ws_task = asyncio.create_task(self._ws_bridge())
@@ -105,6 +121,7 @@ class LiveGateway(NinaGateway):
             ok = isinstance(info, dict) and not info.get("_error")
             conn = bool(info.get("Connected")) if ok else False
             name = info.get("Name", "") if ok else ""
+            # DeviceId 与 list-devices 的 id 一致;部分 NINA/ASCOM 返回只给 Id,保留回退。
             driver_id = str(info.get("DeviceId") or info.get("Id") or "") if ok else ""
             return m.DeviceSummary(type=t, connected=conn, name=name,
                                    driver_id=driver_id,
@@ -118,61 +135,127 @@ class LiveGateway(NinaGateway):
         if isinstance(info, dict) and not info.get("_error"):
             c.connected = bool(info.get("Connected"))
             c.name = info.get("Name", "")
-            c.temperature = float(info.get("Temperature") or 0)
-            c.target_temperature = float(info.get("TemperatureSetPoint") or 0)
+            c.temperature = _f(info.get("Temperature") or 0)
+            # NINA 有 TargetTemp(制冷目标) 与 TemperatureSetPoint(驱动设定),优先前者
+            c.target_temperature = _f(info.get("TargetTemp", info.get("TemperatureSetPoint")))
             c.cooler_on = bool(info.get("CoolerOn"))
-            c.cooler_power = float(info.get("CoolerPower") or 0)
+            c.cooler_power = _f(info.get("CoolerPower") or 0)
             c.gain = int(info.get("Gain") or 0)
             c.offset = int(info.get("Offset") or 0)
             c.chip_width = int(info.get("XSize") or 0)
             c.chip_height = int(info.get("YSize") or 0)
-            c.pixel_size_um = float(info.get("PixelSize") or 0)
+            c.pixel_size_um = _f(info.get("PixelSize") or 0)
             c.has_cooler = bool(info.get("CanSetTemperature"))
             c.is_exposing = bool(info.get("IsExposing"))
             c.state = "exposing" if c.is_exposing else "idle"
         return c
 
+    @staticmethod
+    def _binstr(v) -> str:
+        n = max(1, int(v))
+        return f"{n}x{n}"
+
     async def camera_action(self, action: str, p: dict) -> dict:
         if action == "capture":
-            return _ok(await self._get("/equipment/camera/capture",
-                                       duration=p.get("exposure"), gain=p.get("gain")))
+            # NINA 拍摄用当前 binning,故 bin 先经 set-binning 落地,再启动异步曝光;
+            # gain 随拍摄参数下发(NINA 无独立 set-gain);getResult=false → 立即返回,
+            # 完成由 WS 事件(API-CAPTURE-FINISHED / IMAGE-SAVE)通知,前端再拉预览。
+            if p.get("bin"):
+                await self._get("/equipment/camera/set-binning", binning=self._binstr(p["bin"]))
+            params = {"duration": p.get("exposure"), "gain": p.get("gain"),
+                      "imageType": p.get("image_type") or "SNAPSHOT",
+                      "solve": "false", "save": str(bool(p.get("save", False))).lower(),
+                      "getResult": "false"}
+            params = {k: v for k, v in params.items() if v is not None}
+            return _ok(await self._get("/equipment/camera/capture", **params))
         if action == "abort":
             return _ok(await self._get("/equipment/camera/abort-exposure"))
         if action == "cool":
             return _ok(await self._get("/equipment/camera/cool",
-                                       temperature=p.get("temperature"), cancel="false"))
+                                       temperature=p.get("temperature"),
+                                       minutes=p.get("minutes", -1), cancel="false"))
         if action == "warm":
-            return _ok(await self._get("/equipment/camera/warm", cancel="false"))
+            return _ok(await self._get("/equipment/camera/warm",
+                                       minutes=p.get("minutes", -1), cancel="false"))
         if action == "set_control":
-            # NINA 无通用 set;按项分发(此处仅示意常见项)
-            return {"ok": True, "note": "live 模式部分控制项需经 NINA profile"}
+            name, val = p.get("name"), p.get("value")
+            if name in ("bin", "Bin", "Binning"):
+                return _ok(await self._get("/equipment/camera/set-binning", binning=self._binstr(val)))
+            if name in ("Readout", "ReadoutMode"):
+                return _ok(await self._get("/equipment/camera/set-readout", mode=int(val)))
+            if name in ("USB", "USBLimit"):
+                return _ok(await self._get("/equipment/camera/usb-limit", limit=int(val)))
+            if name == "DewHeater":
+                return _ok(await self._get("/equipment/camera/dew-heater",
+                                           power=str(bool(int(val))).lower()))
+            if name in ("TargetTemp", "Temperature"):
+                return _ok(await self._get("/equipment/camera/cool",
+                                           temperature=float(val), minutes=-1, cancel="false"))
+            if name == "CoolerOn":
+                if int(val):
+                    info = await self._get("/equipment/camera/info")
+                    tt = _f((info or {}).get("TargetTemp", (info or {}).get("TemperatureSetPoint")))
+                    return _ok(await self._get("/equipment/camera/cool",
+                                               temperature=tt, minutes=-1, cancel="false"))
+                return _ok(await self._get("/equipment/camera/warm", minutes=-1, cancel="false"))
+            if name in ("Gain", "Offset"):
+                # NINA Advanced API 无独立 set-gain/offset:Gain 随拍摄参数下发;
+                # Offset 由 NINA Profile 决定,接口不支持动态设置 —— 不报错,如实说明。
+                return {"ok": True, "note": "增益随拍摄下发;偏置经 NINA Profile,接口不支持动态设置"}
+            return {"ok": False, "error": f"live 未映射相机控制项 {name}"}
         return {"ok": False, "error": f"live 未映射相机动作 {action}"}
 
     async def get_image_meta(self, image_id=None) -> m.ImageMeta | None:
+        # 优先用已保存历史的最后一张;无历史(快照未保存)则用曝光结束时间做"新图"标记 + 抓拍统计
         info = await self._get("/image-history", all="true")
         if isinstance(info, list) and info:
             last = info[-1]
             return m.ImageMeta(
                 image_id=len(info) - 1, width=0, height=0,
-                exposure_s=float(last.get("ExposureTime") or 0),
+                exposure_s=_f(last.get("ExposureTime") or 0),
                 gain=int(last.get("Gain") or 0), offset=int(last.get("Offset") or 0),
-                bin=1, filter=last.get("Filter", ""), hfr=float(last.get("HFR") or 0),
+                bin=1, filter=last.get("Filter", ""), hfr=_f(last.get("HFR") or 0),
                 stars=int(last.get("Stars") or 0), captured_at=last.get("Date", ""),
                 image_url="/api/camera/image")
+        # 快照(未保存):只在真正收到 IMAGE-PREPARED(_image_seq 前进)后才报新图。
+        # 切忌用 ExposureEndTime —— NINA 在曝光"开始"就把它设为预计结束时间,会早报一拍
+        #(表现为"拍第二张时才刷出第一张")。
+        if self._image_seq > 0:
+            cam = await self._get("/equipment/camera/info")
+            stats = await self._get("/equipment/camera/capture/statistics")
+            c = cam if isinstance(cam, dict) and not cam.get("_error") else {}
+            s = stats if isinstance(stats, dict) and not stats.get("_error") else {}
+            return m.ImageMeta(
+                image_id=self._image_seq,                 # 仅图像就绪时前进 → 前端据此刷新,不早报
+                width=int(c.get("XSize") or 0), height=int(c.get("YSize") or 0),
+                exposure_s=0.0, gain=int(c.get("Gain") or 0),
+                offset=int(c.get("Offset") or 0), bin=int(c.get("BinX") or 1),
+                filter="", hfr=_f(s.get("HFR") or 0),
+                stars=int(s.get("Stars") or s.get("DetectedStars") or 0),
+                captured_at=str(c.get("ExposureEndTime") or ""), image_url="/api/camera/image")
         return None
 
     async def get_image_png(self, image_id=None, stretch=True) -> bytes | None:
-        try:
-            idx = image_id if image_id is not None else 0
-            r = await self._client.get(self._api + f"/image/{idx}",
-                                       params={"resize": "true", "autoPrepare": "true"})
-            data = r.json()
-            b64 = data.get("Response") if isinstance(data, dict) else None
-            if b64:
-                import base64
-                return base64.b64decode(b64)
-        except Exception:
-            pass
+        # 快照走 /prepared-image(最近一张已处理图,直接回原始字节);已保存图走 /image/{idx}
+        # (stream 省略时返回 base64 信封)。两端点返回形态不同,故按 content-type 分别处理。
+        import base64
+        attempts = [("/prepared-image", {"resize": "true", "autoPrepare": "true"})]
+        if image_id is not None:
+            attempts.append((f"/image/{image_id}", {"resize": "true", "autoPrepare": "true"}))
+        attempts.append(("/image/0", {"resize": "true", "autoPrepare": "true"}))
+        for path, params in attempts:
+            try:
+                r = await self._client.get(self._api + path, params=params)
+                if r.status_code != 200:
+                    continue
+                if r.headers.get("content-type", "").startswith("image/"):
+                    return r.content                     # 原始 PNG/JPEG 字节
+                data = r.json()                          # base64 信封 {Response: "..."}
+                b64 = data.get("Response") if isinstance(data, dict) else None
+                if isinstance(b64, str) and b64:
+                    return base64.b64decode(b64)
+            except Exception:
+                continue
         return None
 
     # -- 赤道仪 ----------------------------------------------------------- #
@@ -182,16 +265,27 @@ class LiveGateway(NinaGateway):
         if isinstance(info, dict) and not info.get("_error"):
             mo.connected = bool(info.get("Connected"))
             mo.name = info.get("Name", "")
-            mo.ra_hours = float(info.get("RightAscension") or 0)
-            mo.dec_degrees = float(info.get("Declination") or 0)
-            mo.ra_text = info.get("RightAscensionString", "")
-            mo.dec_text = info.get("DeclinationString", "")
+            mo.ra_hours = _f(info.get("RightAscension"))
+            mo.dec_degrees = _f(info.get("Declination"))
             mo.tracking = bool(info.get("TrackingEnabled"))
             mo.slewing = bool(info.get("Slewing"))
             mo.at_park = bool(info.get("AtPark"))
-            mo.side_of_pier = str(info.get("SideOfPier", "unknown")).lower()
-            mo.altitude = float(info.get("Altitude") or 0)
-            mo.azimuth = float(info.get("Azimuth") or 0)
+            mo.at_home = bool(info.get("AtHome"))
+            mo.side_of_pier = str(info.get("SideOfPier", "unknown")).lower().replace("pier", "")
+            mo.altitude = _f(info.get("Altitude"))
+            mo.azimuth = _f(info.get("Azimuth"))
+            mo.lst_hours = _f(info.get("SiderealTime"))
+            mo.time_to_meridian_h = _f(info.get("TimeToMeridianFlip"))
+            # 真实台址(NINA 报告)覆盖配置默认,并缓存供 get_conditions
+            lat, lng = _f(info.get("SiteLatitude")), _f(info.get("SiteLongitude"))
+            if lat or lng:
+                mo.site_lat, mo.site_lng = lat, lng
+                mo.site_elev = _f(info.get("SiteElevation"))
+                self._site = (lat, lng)
+            # NINA 未连接时不返回 RA/Dec 字符串,用数值兜底成雕版样式
+            mo.ra_text = info.get("RightAscensionString") or astro.hours_to_hms(mo.ra_hours)
+            mo.dec_text = info.get("DeclinationString") or astro.deg_to_dms(mo.dec_degrees)
+            mo.lst_text = info.get("SiderealTimeString") or astro.hours_to_hms(mo.lst_hours)
         return mo
 
     async def mount_action(self, action: str, p: dict) -> dict:
@@ -223,7 +317,7 @@ class LiveGateway(NinaGateway):
             f.connected = bool(info.get("Connected"))
             f.name = info.get("Name", "")
             f.position = int(info.get("Position") or 0)
-            f.temperature = float(info.get("Temperature") or 0)
+            f.temperature = _f(info.get("Temperature") or 0)
             f.is_moving = bool(info.get("IsMoving"))
         return f
 
@@ -233,7 +327,7 @@ class LiveGateway(NinaGateway):
         if isinstance(info, dict) and not info.get("_error"):
             for pt in info.get("MeasurePoints", []) or []:
                 af.points.append(m.AutoFocusPoint(
-                    position=int(pt.get("Position", 0)), hfr=float(pt.get("Value", 0))))
+                    position=int(pt.get("Position", 0)), hfr=_f(pt.get("Value", 0))))
             cm = info.get("CalculatedFocusPoint") or {}
             af.best_position = int(cm.get("Position", 0)) if cm else None
         return af
@@ -276,12 +370,12 @@ class LiveGateway(NinaGateway):
             g.connected = bool(info.get("Connected"))
             g.name = info.get("Name", "")
             g.state = str(info.get("State", "idle")).lower()
-            g.pixel_scale = float(info.get("PixelScale") or 1)
+            g.pixel_scale = _f(info.get("PixelScale") or 1)
             rms = info.get("RMSError") or {}
             if rms:
-                g.rms_ra = float((rms.get("RA") or {}).get("Arcseconds") or 0)
-                g.rms_dec = float((rms.get("Dec") or {}).get("Arcseconds") or 0)
-                g.rms_total = float((rms.get("Total") or {}).get("Arcseconds") or 0)
+                g.rms_ra = _f((rms.get("RA") or {}).get("Arcseconds") or 0)
+                g.rms_dec = _f((rms.get("Dec") or {}).get("Arcseconds") or 0)
+                g.rms_total = _f((rms.get("Total") or {}).get("Arcseconds") or 0)
         return g
 
     async def get_guider_graph(self) -> list[m.GuideStep]:
@@ -290,10 +384,10 @@ class LiveGateway(NinaGateway):
         if isinstance(info, dict):
             for i, pt in enumerate(info.get("GuideSteps", []) or []):
                 steps.append(m.GuideStep(
-                    t=float(i), ra_raw=float(pt.get("RADistanceRaw") or 0),
-                    dec_raw=float(pt.get("DECDistanceRaw") or 0),
-                    ra_dist=float(pt.get("RADistanceRaw") or 0),
-                    dec_dist=float(pt.get("DECDistanceRaw") or 0)))
+                    t=_f(i), ra_raw=_f(pt.get("RADistanceRaw") or 0),
+                    dec_raw=_f(pt.get("DECDistanceRaw") or 0),
+                    ra_dist=_f(pt.get("RADistanceRaw") or 0),
+                    dec_dist=_f(pt.get("DECDistanceRaw") or 0)))
         return steps
 
     async def guider_action(self, action: str, p: dict) -> dict:
@@ -313,12 +407,12 @@ class LiveGateway(NinaGateway):
     async def get_rotator(self) -> m.RotatorState:
         i = await self._simple_info("rotator")
         return m.RotatorState(connected=bool(i.get("Connected")), name=i.get("Name", ""),
-                              position=float(i.get("Position") or 0))
+                              position=_f(i.get("Position") or 0))
 
     async def get_dome(self) -> m.DomeState:
         i = await self._simple_info("dome")
         return m.DomeState(connected=bool(i.get("Connected")), name=i.get("Name", ""),
-                           azimuth=float(i.get("Azimuth") or 0))
+                           azimuth=_f(i.get("Azimuth") or 0))
 
     async def get_flatdevice(self) -> m.FlatDeviceState:
         i = await self._simple_info("flatdevice")
@@ -332,9 +426,9 @@ class LiveGateway(NinaGateway):
     async def get_weather(self) -> m.WeatherState:
         i = await self._simple_info("weather")
         return m.WeatherState(connected=bool(i.get("Connected")), name=i.get("Name", ""),
-                              temperature=float(i.get("Temperature") or 0),
-                              humidity=float(i.get("Humidity") or 0),
-                              cloud_cover=float(i.get("CloudCover") or 0))
+                              temperature=_f(i.get("Temperature") or 0),
+                              humidity=_f(i.get("Humidity") or 0),
+                              cloud_cover=_f(i.get("CloudCover") or 0))
 
     async def get_safety(self) -> m.SafetyState:
         i = await self._simple_info("safetymonitor")
@@ -382,14 +476,13 @@ class LiveGateway(NinaGateway):
         if isinstance(resp, dict) and not resp.get("_error"):
             return m.PlateSolveResult(
                 ok=True, solved=bool(resp.get("Success", True)),
-                ra_hours=float((resp.get("Coordinates") or {}).get("RA") or 0),
-                dec_degrees=float((resp.get("Coordinates") or {}).get("Dec") or 0),
-                rotation=float(resp.get("PositionAngle") or 0))
+                ra_hours=_f((resp.get("Coordinates") or {}).get("RA") or 0),
+                dec_degrees=_f((resp.get("Coordinates") or {}).get("Dec") or 0),
+                rotation=_f(resp.get("PositionAngle") or 0))
         return m.PlateSolveResult(ok=False, error="NINA 板解算失败或无可解图像")
 
     async def get_conditions(self) -> dict:
-        from gateway.sim import astro
-        sun = astro.sun_altitude(self.s.site_lat, self.s.site_lng)
+        sun = astro.sun_altitude(self._site[0], self._site[1])
         safety = await self._simple_info("safetymonitor")
         return {"ok": True, "sun_altitude": round(sun, 2),
                 "is_safe": bool(safety.get("IsSafe", True)) if safety else None}
@@ -435,7 +528,9 @@ class LiveGateway(NinaGateway):
                             resp = data.get("Response", data)
                             evt = resp.get("Event") if isinstance(resp, dict) else None
                             if evt:
-                                self.bus.publish(evt, data=resp)
+                                if evt in ("IMAGE-PREPARED", "IMAGE-SAVE"):
+                                    self._image_seq += 1   # 图像真正就绪
+                                self.bus.publish(evt, domain=_evt_domain(evt), data=resp)
             except Exception:
                 await asyncio.sleep(5.0)
 
@@ -444,3 +539,22 @@ def _ok(resp: Any) -> dict:
     if isinstance(resp, dict) and resp.get("_error"):
         return {"ok": False, "error": resp["_error"]}
     return {"ok": True, "response": resp}
+
+
+# NINA 事件名 → 设备域(前端按 e.domain 决定刷新哪页;NINA 事件不带域,据名前缀推)
+_EVT_DOMAIN = (
+    ("CAMERA", "camera"), ("IMAGE", "camera"), ("API-CAPTURE", "camera"),
+    ("AUTOFOCUS", "focuser"), ("FOCUSER", "focuser"),
+    ("MOUNT", "mount"), ("FILTERWHEEL", "filterwheel"), ("GUIDER", "guider"),
+    ("ROTATOR", "rotator"), ("DOME", "dome"), ("FLAT", "flatdevice"),
+    ("SWITCH", "switch"), ("WEATHER", "weather"), ("SAFETY", "safetymonitor"),
+    ("SEQUENCE", "sequence"), ("PLATESOLVE", "camera"),
+)
+
+
+def _evt_domain(evt: str) -> str:
+    e = (evt or "").upper()
+    for pre, dom in _EVT_DOMAIN:
+        if e.startswith(pre):
+            return dom
+    return ""

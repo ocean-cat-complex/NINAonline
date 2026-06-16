@@ -9,7 +9,8 @@ if [ -z "${PYTHON:-}" ]; then
   if [ -x /opt/homebrew/bin/python3.13 ]; then
     PYTHON=/opt/homebrew/bin/python3.13
   else
-    PYTHON=python3
+    echo "[doctor] /opt/homebrew/bin/python3.13 not found; set PYTHON to an arm64 Python explicitly" >&2
+    exit 1
   fi
 fi
 

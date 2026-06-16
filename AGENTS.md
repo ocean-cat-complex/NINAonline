@@ -46,6 +46,11 @@ NINAWEB_NINA_URL=http://127.0.0.1:1888
 `NINAWEB_READONLY=true` is enforced in `backend/api/__init__.py` before device
 connect/disconnect, camera/mount/focuser/filterwheel/guider/sequence/framing/aux
 actions, and plate solving.
+`NINAWEB_WRITABLE_DOMAINS` can selectively reopen domains while read-only mode
+remains enabled. Use this only for intentional field testing, for example
+`NINAWEB_WRITABLE_DOMAINS=camera` to allow camera parameters, capture, cooling,
+preview, and plate solving while keeping mount/focuser/sequence and other
+domains read-only.
 
 ## Files
 
@@ -57,6 +62,7 @@ backend/gateway/base.py        gateway abstraction
 backend/gateway/live.py        NINA Advanced API adapter
 backend/gateway/sim/           simulator engine
 frontend/nina-*.html           static UI pages
+frontend/nina-theme.css        shared CSS from upstream SPA refresh
 scripts/start-web.sh           normal sim/live service bootstrap
 scripts/start-readonly.sh      live readonly status-sync bootstrap
 scripts/doctor.sh              macOS validation entrypoint
@@ -106,6 +112,7 @@ Core read endpoints:
 ```text
 GET /api/status
 GET /api/devices
+GET /api/equipment
 GET /api/camera
 GET /api/mount
 GET /api/focuser
@@ -113,9 +120,17 @@ GET /api/filterwheel
 GET /api/guider
 GET /api/sequence
 GET /api/camera/current-image
+GET /api/camera/histogram
 GET /api/events
 WS  /api/socket
 ```
+
+Current macOS branch includes the upstream SPA/camera refresh: aggregate
+equipment loading, live camera control mapping, capture progress locking,
+download/processing progress, client histogram plus MTF stretch, and new-image
+timing fixes. Keep those features, but do not reintroduce Windows deployment
+scripts or x86/Conda assumptions when syncing future `lijs24/NINAonline`
+commits.
 
 ## Safety
 
