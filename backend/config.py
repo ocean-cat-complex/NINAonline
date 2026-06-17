@@ -41,10 +41,22 @@ class Settings:
     nina_api_path: str = "/v2/api"
     nina_socket_path: str = "/v2/socket"
 
+    # PHD2 事件服务器。NINA 的 Advanced API 不暴露导星星点画面,
+    # 所以导星画面只在本机能连到 PHD2 事件端口时可用。
+    phd2_host: str = os.environ.get("NINAWEB_PHD2_HOST", "127.0.0.1")
+    phd2_port: int = int(os.environ.get("NINAWEB_PHD2_PORT", "4400"))
+    phd2_star_size: int = int(os.environ.get("NINAWEB_PHD2_STAR_SIZE", "200"))
+
     # 观测站点(模拟引擎与坐标换算用)—— 默认乌兰察布远程台附近
     site_lat: float = float(os.environ.get("NINAWEB_LAT", "41.0"))
     site_lng: float = float(os.environ.get("NINAWEB_LNG", "113.1"))
     site_elev: float = float(os.environ.get("NINAWEB_ELEV", "1400"))
+
+    # 赤道仪安全护栏。默认只拒绝地平线以下目标;中天限位默认关闭。
+    mount_min_alt_deg: float = float(os.environ.get("NINAWEB_MOUNT_MIN_ALT_DEG", "0"))
+    mount_meridian_limit_deg: float = float(os.environ.get("NINAWEB_MOUNT_MERIDIAN_LIMIT_DEG", "0"))
+    # 远程启动序列默认禁用,因为序列内 GOTO 由 NINA 执行,不会经过本站 slew 护栏。
+    allow_sequence_start: bool = _bool("NINAWEB_ALLOW_SEQUENCE_START", False)
 
     # 协作锁租约(秒)
     control_lease_seconds: int = 45

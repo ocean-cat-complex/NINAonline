@@ -178,10 +178,10 @@ async function refreshSwitch(){
     else ctl = `<input class="fld" data-id="${sw.id}" type="number" min="${sw.min}" max="${sw.max}" value="${sw.value}" style="width:90px">`;
     return `<div class="sw"><span class="k">${sw.name}${sw.writable?'':' <em class="em">只读</em>'}</span><span>${ctl}</span></div>`;
   }).join("");
-  el.querySelectorAll("[data-bool]").forEach(b=>b.onclick=async ()=>{ if(!Ops.requireControl())return;
+  el.querySelectorAll("[data-bool]").forEach(b=>b.onclick=async ()=>{ if(!Ops.requireControl("switch"))return;
     const on=b.textContent==="关"; const r=await Ops.action("switch","set",{id:+b.dataset.id,value:on?1:0});
     if(r.ok)Ops.status("ok","开关已"+(on?"开":"关")); });
-  el.querySelectorAll("input[data-id]").forEach(i=>i.onchange=async ()=>{ if(!Ops.requireControl())return;
+  el.querySelectorAll("input[data-id]").forEach(i=>i.onchange=async ()=>{ if(!Ops.requireControl("switch"))return;
     const r=await Ops.action("switch","set",{id:+i.dataset.id,value:+i.value}); if(r.ok)Ops.status("ok","开关已设值"); });
 }
 
@@ -217,25 +217,25 @@ async function refreshRail(){
 }
 
 // ---------- 一次性事件绑定(静态元素) ----------
-document.getElementById("rot-move").onclick = async ()=>{ if(!Ops.requireControl())return;
+document.getElementById("rot-move").onclick = async ()=>{ if(!Ops.requireControl("rotator"))return;
   const d=await Ops.action("rotator","move",{position:+document.getElementById("rot-to").value}); if(d.ok)Ops.status("ok","旋转器转动"); };
-document.getElementById("rot-sync").onclick = async ()=>{ if(!Ops.requireControl())return;
+document.getElementById("rot-sync").onclick = async ()=>{ if(!Ops.requireControl("rotator"))return;
   const d=await Ops.action("rotator","sync",{position:+document.getElementById("rot-to").value}); if(d.ok)Ops.status("ok","已同步角度"); };
 
-document.querySelectorAll("#dome-body [data-a]").forEach(b=>b.onclick=async ()=>{ if(!Ops.requireControl())return;
+document.querySelectorAll("#dome-body [data-a]").forEach(b=>b.onclick=async ()=>{ if(!Ops.requireControl("dome"))return;
   const r=await Ops.action("dome",b.dataset.a,{}); if(r.ok)Ops.status("ok","圆顶:"+b.textContent); });
-document.getElementById("dome-slew").onclick = async ()=>{ if(!Ops.requireControl())return;
+document.getElementById("dome-slew").onclick = async ()=>{ if(!Ops.requireControl("dome"))return;
   const r=await Ops.action("dome","slew",{azimuth:+document.getElementById("dome-az").value}); if(r.ok)Ops.status("ok","圆顶转向"); };
-document.getElementById("dome-follow").onclick = async ()=>{ if(!Ops.requireControl())return;
+document.getElementById("dome-follow").onclick = async ()=>{ if(!Ops.requireControl("dome"))return;
   const d=await Ops.get("/api/dome");
   const r=await Ops.action("dome","set_follow",{on:!d.following}); if(r.ok)Ops.status("ok",d.following?"取消跟随":"开启跟随"); };
 
-document.querySelectorAll("#flat-body [data-a]").forEach(b=>b.onclick=async ()=>{ if(!Ops.requireControl())return;
+document.querySelectorAll("#flat-body [data-a]").forEach(b=>b.onclick=async ()=>{ if(!Ops.requireControl("flatdevice"))return;
   const r=await Ops.action("flatdevice",b.dataset.a,{}); if(r.ok)Ops.status("ok","平场:"+b.textContent); });
-document.getElementById("flat-light").onclick = async ()=>{ if(!Ops.requireControl())return;
+document.getElementById("flat-light").onclick = async ()=>{ if(!Ops.requireControl("flatdevice"))return;
   const f=await Ops.get("/api/flatdevice");
   const r=await Ops.action("flatdevice","set_light",{on:!f.light_on}); if(r.ok)Ops.status("ok",f.light_on?"关灯":"开灯"); };
-document.getElementById("flat-bright").onchange = async ()=>{ if(!Ops.requireControl())return;
+document.getElementById("flat-bright").onchange = async ()=>{ if(!Ops.requireControl("flatdevice"))return;
   const sl=document.getElementById("flat-bright");
   const r=await Ops.action("flatdevice","set_brightness",{brightness:+sl.value}); if(r.ok)Ops.status("ok","平场亮度 "+sl.value); };
 

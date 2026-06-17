@@ -111,8 +111,8 @@ function applyStatus(el, d){
   info.classList.remove("muted");
   // info 含「圆点 + 名称/未连接」复合标记 —— 保留 innerHTML(字段含可变名称与样式片段)
   info.innerHTML = d.connected
-    ? `<span class="dot on"></span> <span style="color:var(--gold)">${d.name}</span>`
-      + (d.detail?` · ${d.detail}`:"")
+    ? `<span class="dot on"></span> <span style="color:var(--gold)">${Ops.esc(d.name)}</span>`
+      + (d.detail?` · ${Ops.esc(d.detail)}`:"")
     : `<span class="dot"></span> 未连接`;
   el.querySelector(".btn-conn").disabled = !!d.connected;
   el.querySelector(".btn-disc").disabled = !d.connected;
@@ -127,12 +127,9 @@ function applyStatus(el, d){
 
 // 首屏:用聚合数据填好下拉 + 状态(一次成型)
 function applyDevice(el, d){
-  const sel = el.querySelector(".driver");
-  const drivers = d.drivers || [];
-  sel.innerHTML = drivers.map(dr=>`<option value="${dr.id}">${dr.name} · ${dr.category}</option>`).join("")
+  el.querySelector(".driver").innerHTML =
+    (d.drivers||[]).map(dr=>`<option value="${Ops.esc(dr.id)}">${Ops.esc(dr.name)} · ${Ops.esc(dr.category)}</option>`).join("")
     || `<option value="">无可用驱动</option>`;
-  const current = drivers.find(dr=>dr.current || dr.connected);
-  if(current) sel.value = current.id;
   applyStatus(el, d);
 }
 
@@ -146,14 +143,14 @@ async function refresh(){
 function bindRow(el){
   const t = el.dataset.type;
   el.querySelector(".btn-conn").onclick = async ()=>{
-    if(!Ops.requireControl()) return;
+    if(!Ops.requireControl(t)) return;
     const drv = el.querySelector(".driver").value;
     const d = await Ops.post(`/api/equipment/${t}/connect`, {driver_id:drv});
     if(d.ok){ Ops.status("ok",`已连接 ${d.name||t}`); refresh(); }
     else if(!d.locked) Ops.status("err",d.error||"连接失败");
   };
   el.querySelector(".btn-disc").onclick = async ()=>{
-    if(!Ops.requireControl()) return;
+    if(!Ops.requireControl(t)) return;
     const d = await Ops.post(`/api/equipment/${t}/disconnect`, {});
     if(d.ok){ Ops.status("warn",`已断开 ${t}`); refresh(); }
   };

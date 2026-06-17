@@ -123,8 +123,7 @@ class LiveGateway(NinaGateway):
             name = info.get("Name", "") if ok else ""
             # DeviceId 与 list-devices 的 id 一致;部分 NINA/ASCOM 返回只给 Id,保留回退。
             driver_id = str(info.get("DeviceId") or info.get("Id") or "") if ok else ""
-            return m.DeviceSummary(type=t, connected=conn, name=name,
-                                   driver_id=driver_id,
+            return m.DeviceSummary(type=t, connected=conn, name=name, driver_id=driver_id,
                                    state="idle" if conn else "disconnected")
         return list(await asyncio.gather(*[one(t) for t in m.ALL_DEVICE_TYPES]))
 
@@ -165,7 +164,10 @@ class LiveGateway(NinaGateway):
             params = {"duration": p.get("exposure"), "gain": p.get("gain"),
                       "imageType": p.get("image_type") or "SNAPSHOT",
                       "solve": "false", "save": str(bool(p.get("save", False))).lower(),
-                      "getResult": "false"}
+                      "getResult": "false",
+                      # 不让 NINA 自动拉伸:出"线性"预备图,拉伸交给前端客户端(对标 asiair)。
+                      # 否则 NINA 会归一化亮度,前端直方图无法随曝光真实偏移。
+                      "skipAutoStretch": "true"}
             params = {k: v for k, v in params.items() if v is not None}
             return _ok(await self._get("/equipment/camera/capture", **params))
         if action == "abort":
@@ -239,9 +241,12 @@ class LiveGateway(NinaGateway):
         # 快照走 /prepared-image(最近一张已处理图,直接回原始字节);已保存图走 /image/{idx}
         # (stream 省略时返回 base64 信封)。两端点返回形态不同,故按 content-type 分别处理。
         import base64
-        attempts = [("/prepared-image", {"resize": "true", "autoPrepare": "true"})]
+        # autoPrepare=false → 取"线性"图(不在服务端再拉伸),前端据此算直方图(随曝光真实偏移)+ 自行拉伸显示。
+        # 回退到 autoPrepare=true(已拉伸)以防线性取不到。
+        attempts = [("/prepared-image", {"resize": "true", "autoPrepare": "false"}),
+                    ("/prepared-image", {"resize": "true", "autoPrepare": "true"})]
         if image_id is not None:
-            attempts.append((f"/image/{image_id}", {"resize": "true", "autoPrepare": "true"}))
+            attempts.append((f"/image/{image_id}", {"resize": "true", "autoPrepare": "false"}))
         attempts.append(("/image/0", {"resize": "true", "autoPrepare": "true"}))
         for path, params in attempts:
             try:
@@ -288,8 +293,54 @@ class LiveGateway(NinaGateway):
             mo.lst_text = info.get("SiderealTimeString") or astro.hours_to_hms(mo.lst_hours)
         return mo
 
+    async def _slew_safety(self, ra, dec) -> dict | None:
+        """转向护栏(防打腿):slew/goto 前校验目标安全。返回 None=放行,否则返回拒绝响应。
+        规则(均 env 可调,见 config):
+          1) 目标地平高度 < mount_min_alt_deg → 拒绝(防低空撞腿/朝地)。
+          2) mount_meridian_limit_deg>0 时,目标在当前墩侧越过中天进入配重上扬区超过该角度 → 拒绝。
+        读不到赤道仪状态一律拒绝(fail-safe)。park/home/stop/tracking/sync/flip 不经此校验。"""
+        def _num(v):
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                return None
+            return f if math.isfinite(f) else None
+        # 1) 目标坐标必须合法:RA∈[0,24) Dec∈[-90,90];缺失/越界/非数 → fail-safe 拒绝
+        ra, dec = _num(ra), _num(dec)
+        if ra is None or dec is None or not (0 <= ra < 24) or not (-90 <= dec <= 90):
+            return {"ok": False, "blocked": True, "error": "护栏:slew 目标坐标缺失/越界,已拒绝"}
+        info = await self._get("/equipment/mount/info")
+        if not isinstance(info, dict) or info.get("_error") or not info.get("Connected"):
+            return {"ok": False, "blocked": True, "error": "护栏:读不到赤道仪状态,安全起见拒绝转向"}
+        # 2) 站纬/恒星时必须有效(不再用 _f 折成 0 蒙混);无效 → 无法核算高度 → 拒绝
+        lat, lst = _num(info.get("SiteLatitude")), _num(info.get("SiderealTime"))
+        if lat is None or not (-90 <= lat <= 90) or lst is None or not (0 <= lst < 24):
+            return {"ok": False, "blocked": True,
+                    "error": "护栏:赤道仪站纬/恒星时无效,无法核算安全高度 —— 拒绝转向"}
+        ha_deg = (((lst - ra + 12) % 24) - 12) * 15.0      # >0=已过中天(西), <0=未过(东)
+        ha, latr, decr = math.radians(ha_deg), math.radians(lat), math.radians(dec)
+        sin_alt = math.sin(decr) * math.sin(latr) + math.cos(decr) * math.cos(latr) * math.cos(ha)
+        alt = math.degrees(math.asin(max(-1.0, min(1.0, sin_alt))))
+        if alt < self.s.mount_min_alt_deg:
+            return {"ok": False, "blocked": True,
+                    "error": f"护栏拦截:目标高度 {alt:.1f}° 低于安全下限 {self.s.mount_min_alt_deg:.0f}°,拒绝转向(防打腿)"}
+        lim = self.s.mount_meridian_limit_deg
+        if lim and lim > 0:
+            side = str(info.get("SideOfPier", "")).lower().replace("pier", "")
+            # 3) 中天限位启用但墩侧未知 → fail-closed(否则方向判断不可靠会放过危险侧)
+            if side not in ("east", "west"):
+                return {"ok": False, "blocked": True,
+                        "error": "护栏:中天限位已启用但赤道仪墩侧(SideOfPier)未知 —— fail-safe 拒绝转向"}
+            if (side == "west" and ha_deg > lim) or (side == "east" and ha_deg < -lim):
+                return {"ok": False, "blocked": True,
+                        "error": f"护栏拦截:目标过中天 {ha_deg:+.1f}°(墩侧={side},限位 {lim:.0f}°),"
+                                 f"配重上扬/打腿风险 —— 拒绝转向,请先在 NINA 翻转或确认安全"}
+        return None
+
     async def mount_action(self, action: str, p: dict) -> dict:
         if action == "slew":
+            if (err := await self._slew_safety(p.get("ra"), p.get("dec"))) is not None:
+                return err
             return _ok(await self._get("/equipment/mount/slew",
                                        ra=p.get("ra"), dec=p.get("dec")))
         if action == "park":
@@ -333,9 +384,13 @@ class LiveGateway(NinaGateway):
         return af
 
     async def focuser_action(self, action: str, p: dict) -> dict:
-        if action in ("move_abs", "move_rel"):
-            pos = p.get("position")
-            return _ok(await self._get("/equipment/focuser/move", position=pos))
+        if action == "move_abs":
+            return _ok(await self._get("/equipment/focuser/move", position=int(p.get("position", 0))))
+        if action == "move_rel":
+            # NINA 只接受绝对位:取当前位 + 相对步进
+            info = await self._get("/equipment/focuser/info")
+            cur = int((info or {}).get("Position") or 0) if isinstance(info, dict) else 0
+            return _ok(await self._get("/equipment/focuser/move", position=cur + int(p.get("steps", 0))))
         if action == "halt":
             return _ok(await self._get("/equipment/focuser/stop-move"))
         if action == "autofocus_start":
@@ -349,6 +404,7 @@ class LiveGateway(NinaGateway):
         if isinstance(info, dict) and not info.get("_error"):
             fw.connected = bool(info.get("Connected"))
             fw.name = info.get("Name", "")
+            fw.is_moving = bool(info.get("IsMoving"))
             sel = info.get("SelectedFilter") or {}
             fw.position = int(sel.get("Id", 0)) if sel else 0
             for fl in info.get("AvailableFilters", []) or []:
@@ -376,6 +432,13 @@ class LiveGateway(NinaGateway):
                 g.rms_ra = _f((rms.get("RA") or {}).get("Arcseconds") or 0)
                 g.rms_dec = _f((rms.get("Dec") or {}).get("Arcseconds") or 0)
                 g.rms_total = _f((rms.get("Total") or {}).get("Arcseconds") or 0)
+            # PHD2 逐帧指标:NINA 把它聚合进 LastGuideStep
+            ls = info.get("LastGuideStep") or {}
+            if ls:
+                g.snr = _f(ls.get("SNR"))
+                g.star_mass = _f(ls.get("StarMass"))
+                g.hfd = _f(ls.get("HFD"))
+                g.avg_dist = _f(ls.get("AvgDist"))
         return g
 
     async def get_guider_graph(self) -> list[m.GuideStep]:
@@ -397,7 +460,88 @@ class LiveGateway(NinaGateway):
             return _ok(await self._get("/equipment/guider/stop"))
         if action == "clear_calibration":
             return _ok(await self._get("/equipment/guider/clear-calibration"))
+        if action in ("dither", "auto_select"):
+            # NINA Advanced API 未提供独立端点:抖动在序列拍摄中自动进行;选星请在 PHD2 内操作。
+            return {"ok": False,
+                    "error": "NINA 接口不支持独立抖动/自动选星(抖动随序列自动进行,选星在 PHD2 内做)"}
         return {"ok": False, "error": f"live 未映射导星动作 {action}"}
+
+    # -- 导星画面:直连 PHD2 事件服务器(TCP),行分隔 JSON-RPC ------------- #
+    async def _phd2_rpc(self, method: str, params=None, timeout: float = 3.0) -> dict | None:
+        """与 PHD2 跑一次请求/响应。连接后 PHD2 会先推一串事件行(Version/AppState…),
+        我们发出请求后逐行读、跳过事件行,直到读到 id 匹配的响应。短连接、即用即关:
+        PHD2 支持多客户端并存(NINA 也连着),不影响导星。"""
+        import uuid
+        host, port = self.s.phd2_host, self.s.phd2_port
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port), timeout=timeout)
+        except (OSError, asyncio.TimeoutError):
+            return None        # PHD2 不可达 / 服务器未开
+        rid = uuid.uuid4().hex
+        req = {"method": method, "id": rid}
+        if params is not None:
+            req["params"] = params
+        try:
+            writer.write((json.dumps(req) + "\r\n").encode("utf-8"))
+            await writer.drain()
+
+            async def _read_until():
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        return None        # 对端关闭
+                    line = line.strip()
+                    if not line.startswith(b"{"):
+                        continue
+                    try:
+                        o = json.loads(line)
+                    except ValueError:
+                        continue
+                    if o.get("Event") is not None:
+                        continue           # 事件行,跳过
+                    if str(o.get("id")) == rid:
+                        return o
+
+            return await asyncio.wait_for(_read_until(), timeout=timeout)
+        except (OSError, asyncio.TimeoutError):
+            return None
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+
+    async def get_guider_star_image(self) -> dict:
+        import base64
+        import numpy as np
+        from gateway.sim import imaging
+
+        resp = await self._phd2_rpc("get_star_image", params=[self.s.phd2_star_size])
+        if resp is None:
+            return {"available": False, "reason": "PHD2 不可达(服务器未开或未连接)"}
+        if "result" not in resp:
+            # 多半是"未选星":PHD2 在未导星/未锁定星点时对 get_star_image 返回 error
+            err = (resp.get("error") or {}).get("message") if isinstance(resp.get("error"), dict) else None
+            return {"available": False, "reason": err or "PHD2 当前未跟踪星点"}
+        r = resp["result"]
+        try:
+            w, h = int(r["width"]), int(r["height"])
+            raw = base64.b64decode(r["pixels"])
+            arr = np.frombuffer(raw, dtype="<u2")[:w * h].reshape(h, w)
+            png = imaging.stretch_guide_png(arr)
+            sp = r.get("star_pos")
+            if not (isinstance(sp, (list, tuple)) and len(sp) >= 2):
+                sp = [w / 2.0, h / 2.0]      # 畸形/缺失 → 居中
+            star = [float(sp[0]), float(sp[1])]
+        except (KeyError, ValueError, TypeError, IndexError):
+            return {"available": False, "reason": "PHD2 画面数据无法解析"}
+        return {
+            "available": True,
+            "frame": r.get("frame"),
+            "width": w, "height": h,
+            "star": star,
+            "image": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
+        }
 
     # -- 其余设备:尽力读 info,动作多数未在 NINA API 暴露 ----------------- #
     async def _simple_info(self, dev: str) -> dict:
@@ -498,8 +642,17 @@ class LiveGateway(NinaGateway):
 
     async def sequence_action(self, action: str, p: dict) -> dict:
         mp = {"start": "/sequence/start", "stop": "/sequence/stop", "reset": "/sequence/reset"}
+        # 远程启动序列默认禁用:序列内 GOTO 在 NINA 内部执行,不经本站 _slew_safety 护栏
+        if action == "start" and not self.s.allow_sequence_start:
+            return {"ok": False, "blocked": True,
+                    "error": "护栏:远程启动序列默认禁用 —— 序列内 GOTO 不经本站赤道仪护栏,"
+                             "只能靠 NINA 自身中天翻转/限位。确需远程启动请设 NINAWEB_ALLOW_SEQUENCE_START=1 "
+                             "并确认 NINA 已配好安全机制"}
         if action in mp:
             return _ok(await self._get(mp[action]))
+        if action == "set_plan":
+            return {"ok": False, "unsupported": True,
+                    "error": "live 暂不支持从本站保存序列计划 —— 请在 NINA 端编排/加载序列(本站仅 start/stop/reset)"}
         return {"ok": False, "error": f"live 未映射序列动作 {action}"}
 
     async def get_framing(self) -> m.FramingState:
@@ -507,9 +660,17 @@ class LiveGateway(NinaGateway):
 
     async def framing_action(self, action: str, p: dict) -> dict:
         if action == "set_coordinates":
+            self._framing_target = (p.get("ra"), p.get("dec"))   # 记住构图目标,供 slew_center 护栏核算
             return _ok(await self._get("/framing/set-coordinates",
                                        ra=p.get("ra"), dec=p.get("dec")))
         if action == "slew_center":
+            # 构图页"转向并居中"会移动赤道仪 → 必须经 _slew_safety(防绕过护栏打腿)
+            tgt = getattr(self, "_framing_target", None)
+            if not tgt or tgt[0] is None or tgt[1] is None:
+                return {"ok": False, "blocked": True,
+                        "error": "护栏:未知构图目标坐标,请先「设置构图坐标」再转向(防打腿)"}
+            if (err := await self._slew_safety(tgt[0], tgt[1])) is not None:
+                return err
             return _ok(await self._get("/framing/slew", option="center"))
         return {"ok": False, "error": "live 未映射"}
 

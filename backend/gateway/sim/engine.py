@@ -114,12 +114,9 @@ class SimGateway(NinaGateway):
     # 设备生命周期
     # ====================================================================== #
     async def list_drivers(self, device_type: str) -> list[m.DriverDescriptor]:
-        st = self._state(device_type)
-        connected = bool(getattr(st, "connected", False))
         sim = m.DriverDescriptor(id=f"sim.{device_type}", name=f"模拟{device_type}",
                                  category="Simulator",
-                                 description="内置模拟驱动,无需硬件",
-                                 connected=connected, current=connected)
+                                 description="内置模拟驱动,无需硬件")
         ascom = m.DriverDescriptor(id=f"ascom.{device_type}", name=f"ASCOM {device_type} (未接入)",
                                    category="ASCOM", description="占位:provider=live 时由 NINA 提供")
         return [sim, ascom]
@@ -401,6 +398,11 @@ class SimGateway(NinaGateway):
         g.rms_ra = round((sum(s.ra_dist ** 2 for s in recent) / len(recent)) ** 0.5, 3)
         g.rms_dec = round((sum(s.dec_dist ** 2 for s in recent) / len(recent)) ** 0.5, 3)
         g.rms_total = round((g.rms_ra ** 2 + g.rms_dec ** 2) ** 0.5, 3)
+        # PHD2 式星点指标(模拟):随导星质量小幅抖动
+        g.snr = round(max(3.0, 42 + random.uniform(-6, 6)), 1)
+        g.star_mass = round(28000 + random.uniform(-3000, 3000), 0)
+        g.hfd = round(2.6 + random.uniform(-0.2, 0.2), 2)
+        g.avg_dist = round(math.hypot(ra_raw, dec_raw) * 0.7, 3)
 
     def _tick_weather(self, dt: float) -> None:
         w = self.weather
@@ -477,6 +479,26 @@ class SimGateway(NinaGateway):
 
     async def get_guider_graph(self) -> list[m.GuideStep]:
         return self._guide_steps[-120:]
+
+    async def get_guider_star_image(self) -> dict:
+        import base64
+        g = self.guider
+        if not g.connected or g.state not in ("guiding", "dithering", "calibrating"):
+            return {"available": False, "reason": "SIM:未在导星(开始导星后显示星点画面)"}
+        size = max(15, int(self.s.phd2_star_size))
+        last = self._guide_steps[-1] if self._guide_steps else None
+        drift = (last.ra_raw if last else 0.0)
+        img, sx, sy = imaging.render_guide_star(
+            size, seed=int(self._guide_t0) & 0x7FFFFFFF,
+            hfd=g.hfd or 2.6, snr=g.snr or 40.0, drift=drift)
+        png = imaging.stretch_guide_png(img)
+        return {
+            "available": True,
+            "frame": int(self._guide_t0),
+            "width": size, "height": size,
+            "star": [sx, sy],
+            "image": "data:image/png;base64," + base64.b64encode(png).decode("ascii"),
+        }
 
     async def get_rotator(self) -> m.RotatorState:
         return self.rotator
